@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-voice-alerts",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "MIT",
   "type": "module",
   "description": "Local Piper TTS voice alerts for actionable BB events: questions, approvals, errors, root chat completions, and agent announcements.",
