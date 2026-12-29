@@ -1,0 +1,58 @@
+{
+  "name": "bb-plugin-voice-alerts",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Local Piper TTS voice alerts for actionable BB events: questions, approvals, errors, root chat completions, and agent announcements.",
+  "author": "VyacheslavTeplyakov",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts.git"
+  },
+  "homepage": "https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts#readme",
+  "bugs": {
+    "url": "https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts/issues"
+  },
+  "keywords": [
+    "bb-plugin",
+    "voice-alerts",
+    "tts",
+    "piper",
+    "linux",
+    "notifications"
+  ],
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.343"
+  },
+  "bb": {
+    "name": "Voice Alerts",
+    "description": "Local Piper TTS voice alerts for questions, approvals, errors, root chat completions, and explicit agent messages.",
+    "branding": {
+      "icon": "Volume2"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills"
+    ]
+  },
+  "scripts": {
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "build": "bb plugin build"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.343",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "better-sqlite3": "^13.0.3",
+    "cron-parser": "^5.5.0",
+    "hono": "^4.11.9",
+    "typescript": "^5.7.0",
+    "vitest": "^4.1.1"
+  }
+}
