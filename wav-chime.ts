@@ -182,3 +182,36 @@ export function wrapSpeechWav(
     pcmData: Buffer.concat(segments),
   });
 }
+
+export interface ChimeOnlyWavOptions {
+  sampleRate?: number;
+  numChannels?: number;
+  leadInSilenceMs?: number;
+  tailSilenceMs?: number;
+}
+
+/**
+ * Generates a standalone 16-bit PCM WAV containing DAC wake-up silence,
+ * the soft harmonic chime ("трунь"), and a short tail silence.
+ */
+export function createChimeOnlyWav(
+  options: ChimeOnlyWavOptions = {},
+): Buffer {
+  const sampleRate = options.sampleRate ?? 22050;
+  const numChannels = options.numChannels ?? 1;
+  const leadInMs = options.leadInSilenceMs ?? 180;
+  const tailMs = options.tailSilenceMs ?? 80;
+
+  const pcmData = Buffer.concat([
+    makeSilencePcm(leadInMs, sampleRate, numChannels),
+    makeChimePcm(sampleRate, numChannels),
+    makeSilencePcm(tailMs, sampleRate, numChannels),
+  ]);
+
+  return encodePcmWav({
+    sampleRate,
+    numChannels,
+    bitsPerSample: 16,
+    pcmData,
+  });
+}

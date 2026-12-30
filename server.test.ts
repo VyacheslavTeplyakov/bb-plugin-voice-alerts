@@ -8,7 +8,12 @@ import {
 import { describe, expect, it } from "vitest";
 import { createVoiceAlertsPlugin } from "./server.js";
 import { sanitizeSpeechText } from "./speech-text.js";
-import { encodePcmWav, parsePcmWav, wrapSpeechWav } from "./wav-chime.js";
+import {
+  createChimeOnlyWav,
+  encodePcmWav,
+  parsePcmWav,
+  wrapSpeechWav,
+} from "./wav-chime.js";
 
 const packageRoot = dirname(fileURLToPath(import.meta.url));
 
@@ -69,8 +74,11 @@ describe("sanitizeSpeechText", () => {
 });
 
 describe("bb-plugin-voice-alerts", () => {
-  it("speaks for root thread idle and skips child threads", async () => {
+  it("never speaks automatically on lifecycle events, only plays chime", async () => {
     const spoken: string[] = [];
+    let chimes = 0;
+    let clock = 10_000;
+
     const { bb, harness } = createFakePluginHost({
       pluginId: "voice-alerts",
     });
@@ -79,36 +87,67 @@ describe("bb-plugin-voice-alerts", () => {
       speaker: async (text) => {
         spoken.push(text);
       },
+      chimePlayer: async () => {
+        chimes += 1;
+      },
       checkDnd: async () => false,
+      now: () => clock,
     })(bb);
 
-    // Child thread must NOT speak on idle
-    await harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({
-        id: "thr_child",
-        title: "Внутренний воркер",
-        parentThreadId: "thr_root",
-      }),
-      lastAssistantText: "Передал результат родителю",
-    });
-    expect(spoken).toEqual([]);
-
-    // Root thread (no parent) MUST speak on idle
     await harness.behavior.emitThreadEvent("thread.idle", {
       thread: makeThreadResponse({
         id: "thr_root",
-        title: "Сборка релиза",
+        title: "Ведущий чат",
         parentThreadId: null,
       }),
-      lastAssistantText: "Всё готово",
+      lastAssistantText: "Передал задачу воркеру",
     });
-    expect(spoken).toEqual(["Чат «Сборка релиза» завершил работу."]);
+    expect(spoken).toEqual([]);
+    expect(chimes).toBe(1);
+
+    clock += 3_000;
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_child",
+        title: "Воркер",
+        parentThreadId: "thr_root",
+      }),
+      lastAssistantText: "Сделал часть",
+    });
+    expect(spoken).toEqual([]);
+    expect(chimes).toBe(2);
+
+    clock += 3_000;
+    await harness.behavior.emitThreadEvent("interaction.pending", {
+      thread: makeThreadResponse({
+        id: "thr_q",
+        title: "Вопрос",
+        parentThreadId: null,
+      }),
+      interaction: makeQuestionInteraction("thr_q", "Подтверди"),
+    });
+
+    clock += 3_000;
+    await harness.behavior.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({
+        id: "thr_err",
+        title: "Ошибка",
+        parentThreadId: null,
+      }),
+      error: "boom",
+    });
+
+    expect(spoken).toEqual([]);
+    expect(chimes).toBe(4);
 
     await harness.lifecycle.dispose();
   });
 
-  it("does not double-speak on thread.idle after explicit voice_alert in the same turn", async () => {
+  it("speaks when agent calls voice_alert and suppresses redundant idle chime in the same turn", async () => {
     const spoken: string[] = [];
+    let chimes = 0;
+    let clock = 10_000;
+
     const { bb, harness } = createFakePluginHost({
       pluginId: "voice-alerts",
     });
@@ -117,7 +156,11 @@ describe("bb-plugin-voice-alerts", () => {
       speaker: async (text) => {
         spoken.push(text);
       },
+      chimePlayer: async () => {
+        chimes += 1;
+      },
       checkDnd: async () => false,
+      now: () => clock,
     })(bb);
 
     const thread = makeThreadResponse({
@@ -133,73 +176,85 @@ describe("bb-plugin-voice-alerts", () => {
       { threadId: "thr_1" },
     );
     expect(String(toolResult)).toContain("Spoken");
+    expect(spoken).toEqual(["Собрал релиз, проверь дифф."]);
+    expect(chimes).toBe(0);
 
-    // Idle in same turn should be skipped
+    // Idle in the same turn does not chime right after speaking
+    clock += 5_000;
     await harness.behavior.emitThreadEvent("thread.idle", {
       thread,
       lastAssistantText: "Готово",
     });
-    expect(spoken).toEqual(["Собрал релиз, проверь дифф."]);
+    expect(chimes).toBe(0);
 
-    // Next turn clears the per-turn flag, so idle speaks again
+    // Next turn clears per-turn flag so idle chimes normally again
     await harness.behavior.emitThreadEvent("thread.active", { thread });
     await harness.behavior.emitThreadEvent("thread.idle", {
       thread,
-      lastAssistantText: "Готово ещё раз",
+      lastAssistantText: "Передал дальше",
     });
-    expect(spoken).toEqual([
-      "Собрал релиз, проверь дифф.",
-      "Чат «Деплой» завершил работу.",
-    ]);
+    expect(chimes).toBe(1);
+    expect(spoken).toEqual(["Собрал релиз, проверь дифф."]);
 
     await harness.lifecycle.dispose();
   });
 
-  it("speaks on interaction.pending and thread.failed", async () => {
-    const spoken: string[] = [];
+  it("supports chimeOnIdle modes: root and off", async () => {
+    let chimes = 0;
+    let clock = 10_000;
+
     const { bb, harness } = createFakePluginHost({
       pluginId: "voice-alerts",
+      settings: { chimeOnIdle: "root" },
     });
 
     await createVoiceAlertsPlugin({
-      speaker: async (text) => {
-        spoken.push(text);
+      speaker: async () => {},
+      chimePlayer: async () => {
+        chimes += 1;
       },
       checkDnd: async () => false,
+      now: () => clock,
     })(bb);
 
-    const childThread = makeThreadResponse({
-      id: "thr_child_q",
-      title: "Миграция базы",
-      parentThreadId: "thr_parent",
-    });
-
-    await harness.behavior.emitThreadEvent("interaction.pending", {
-      thread: childThread,
-      interaction: makeQuestionInteraction(
-        childThread.id,
-        "Выбери движок озвучки",
-      ),
-    });
-
-    await harness.behavior.emitThreadEvent("thread.failed", {
+    await harness.behavior.emitThreadEvent("thread.idle", {
       thread: makeThreadResponse({
-        id: "thr_err",
-        title: "Тесты API",
+        id: "thr_child",
+        title: "Воркер",
+        parentThreadId: "thr_root",
+      }),
+      lastAssistantText: "done",
+    });
+    expect(chimes).toBe(0);
+
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_root",
+        title: "Корень",
         parentThreadId: null,
       }),
-      error: "boom",
+      lastAssistantText: "done",
     });
+    expect(chimes).toBe(1);
 
-    expect(spoken[0]).toContain("Миграция базы");
-    expect(spoken[0]).toContain("Выбери движок озвучки");
-    expect(spoken[1]).toBe("В чате «Тесты API» произошла ошибка.");
+    await harness.behavior.setSettings({ chimeOnIdle: "off" });
+    clock += 5_000;
+    await harness.behavior.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({
+        id: "thr_root",
+        title: "Корень",
+        parentThreadId: null,
+      }),
+      lastAssistantText: "done",
+    });
+    expect(chimes).toBe(1);
 
     await harness.lifecycle.dispose();
   });
 
   it("respects swaync DND unless forced via CLI, and supports per-thread mute", async () => {
     const spoken: string[] = [];
+    let chimes = 0;
     let dnd = true;
     const { bb, harness } = createFakePluginHost({
       pluginId: "voice-alerts",
@@ -208,6 +263,9 @@ describe("bb-plugin-voice-alerts", () => {
     await createVoiceAlertsPlugin({
       speaker: async (text) => {
         spoken.push(text);
+      },
+      chimePlayer: async () => {
+        chimes += 1;
       },
       checkDnd: async () => dnd,
     })(bb);
@@ -220,7 +278,7 @@ describe("bb-plugin-voice-alerts", () => {
       }),
       lastAssistantText: "done",
     });
-    expect(spoken).toEqual([]);
+    expect(chimes).toBe(0);
 
     const forced = await harness.behavior.runCli([
       "say",
@@ -229,6 +287,10 @@ describe("bb-plugin-voice-alerts", () => {
     ]);
     expect(forced.exitCode).toBe(0);
     expect(spoken).toEqual(["Срочная проверка"]);
+
+    const forcedChime = await harness.behavior.runCli(["chime", "--force"]);
+    expect(forcedChime.exitCode).toBe(0);
+    expect(chimes).toBe(1);
 
     // Turn DND off and mute a specific thread
     dnd = false;
@@ -239,73 +301,14 @@ describe("bb-plugin-voice-alerts", () => {
     ]);
     expect(muteRes.exitCode).toBe(0);
 
-    await harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({
-        id: "thr_muted",
-        title: "Замьюченный",
-        parentThreadId: null,
-      }),
-      lastAssistantText: "done",
-    });
+    const mutedTool = await harness.behavior.callAgentTool(
+      "voice_alert",
+      { message: "Не должно прозвучать" },
+      { threadId: "thr_muted" },
+    );
+    expect(String(mutedTool)).toContain("muted");
     expect(spoken).toEqual(["Срочная проверка"]);
 
-    await harness.lifecycle.dispose();
-  });
-
-  it("cancels queued automatic alerts when thread is read", async () => {
-    const spoken: string[] = [];
-    let releaseFirst!: () => void;
-    let calls = 0;
-
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "voice-alerts",
-    });
-
-    await createVoiceAlertsPlugin({
-      speaker: async (text) => {
-        calls += 1;
-        if (calls === 1) {
-          await new Promise<void>((resolve) => {
-            releaseFirst = resolve;
-          });
-        }
-        spoken.push(text);
-      },
-      checkDnd: async () => false,
-    })(bb);
-
-    const firstIdle = harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({
-        id: "thr_a",
-        title: "Первый",
-        parentThreadId: null,
-      }),
-      lastAssistantText: "done",
-    });
-    const secondIdle = harness.behavior.emitThreadEvent("thread.idle", {
-      thread: makeThreadResponse({
-        id: "thr_b",
-        title: "Второй",
-        parentThreadId: null,
-      }),
-      lastAssistantText: "done",
-    });
-
-    // Wait a tick so first is actively speaking and second is queued
-    await new Promise((r) => setTimeout(r, 15));
-
-    await harness.behavior.emitThreadEvent("experimental_thread.read", {
-      thread: makeThreadResponse({
-        id: "thr_b",
-        title: "Второй",
-        parentThreadId: null,
-      }),
-    });
-
-    releaseFirst();
-    await Promise.all([firstIdle, secondIdle]);
-
-    expect(spoken).toEqual(["Чат «Первый» завершил работу."]);
     await harness.lifecycle.dispose();
   });
 
@@ -318,7 +321,7 @@ describe("bb-plugin-voice-alerts", () => {
   });
 });
 
-describe("wrapSpeechWav", () => {
+describe("wav-chime", () => {
   it("prepends wake-up silence and chime cleanly onto a 16-bit PCM WAV", () => {
     const sampleRate = 22050;
     const speechSamples = Buffer.alloc(sampleRate * 2); // 1 second of PCM
@@ -342,12 +345,25 @@ describe("wrapSpeechWav", () => {
     );
     expect(withoutChime.pcmData.length).toBeGreaterThan(speechSamples.length);
 
-    // First sample in lead-in silence is 0, while chime region has non-zero energy
     expect(withChime.pcmData.readInt16LE(0)).toBe(0);
     const chimeProbeOffset = Math.round(sampleRate * 0.22) * 2;
     let peak = 0;
     for (let o = chimeProbeOffset; o < chimeProbeOffset + 400; o += 2) {
       peak = Math.max(peak, Math.abs(withChime.pcmData.readInt16LE(o)));
+    }
+    expect(peak).toBeGreaterThan(1000);
+  });
+
+  it("generates a standalone chime-only WAV with wake-up silence", () => {
+    const chimeWav = parsePcmWav(createChimeOnlyWav());
+    expect(chimeWav.sampleRate).toBe(22050);
+    expect(chimeWav.numChannels).toBe(1);
+    expect(chimeWav.pcmData.readInt16LE(0)).toBe(0);
+
+    const chimeProbeOffset = Math.round(22050 * 0.22) * 2;
+    let peak = 0;
+    for (let o = chimeProbeOffset; o < chimeProbeOffset + 400; o += 2) {
+      peak = Math.max(peak, Math.abs(chimeWav.pcmData.readInt16LE(o)));
     }
     expect(peak).toBeGreaterThan(1000);
   });

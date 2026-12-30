@@ -5,13 +5,7 @@ import {
   type BbPluginApi,
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import {
-  formatInteractionAnnouncement,
-  formatThreadFailedAnnouncement,
-  formatThreadIdleAnnouncement,
-  sanitizeSpeechText,
-  shouldSpeakIdleThread,
-} from "./speech-text.js";
+import { sanitizeSpeechText } from "./speech-text.js";
 import {
   DEFAULT_MODEL_PATH,
   DEFAULT_PIPER_BIN,
@@ -20,6 +14,7 @@ import {
   expandHome,
   fileIsExecutable,
   fileIsReadable,
+  type ChimeExecutor,
   type DndChecker,
   type SpeakExecutor,
 } from "./tts-runner.js";
@@ -28,6 +23,7 @@ const KV_MUTED_THREADS = "muted_threads";
 
 export interface VoiceAlertsPluginDeps {
   speaker?: SpeakExecutor;
+  chimePlayer?: ChimeExecutor;
   checkDnd?: DndChecker;
   now?: () => number;
 }
@@ -40,29 +36,25 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
         label: "Enable voice alerts",
         default: true,
       },
-      speakRootIdle: {
-        type: "boolean",
-        label: "Speak when root chats finish (no parent thread)",
-        default: true,
+      chimeOnIdle: {
+        type: "select",
+        label: "Play chime sound when a chat finishes (no voice)",
+        options: ["all", "root", "off"],
+        experimental_optionLabels: {
+          all: "All chats (default)",
+          root: "Root chats only",
+          off: "Off",
+        },
+        default: "all",
       },
-      speakInteractions: {
+      playChime: {
         type: "boolean",
-        label: "Speak on questions and approval prompts",
-        default: true,
-      },
-      speakFailures: {
-        type: "boolean",
-        label: "Speak when a thread fails",
+        label: "Play a short chime before spoken voice alerts",
         default: true,
       },
       respectSwayncDnd: {
         type: "boolean",
         label: "Stay silent when swaync Do Not Disturb is active",
-        default: true,
-      },
-      playChime: {
-        type: "boolean",
-        label: "Play a short chime before speaking (prevents audio clip)",
         default: true,
       },
       piperBin: {
@@ -117,6 +109,7 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
         };
       },
       speaker: deps.speaker,
+      chimePlayer: deps.chimePlayer,
       checkDnd: deps.checkDnd,
       logger: bb.log,
       now: deps.now,
@@ -126,98 +119,62 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
       queue.dispose();
     });
 
-    // Clear per-turn announcement tracking whenever a thread starts a new turn.
+    // Track per-turn explicit voice calls so we don't chime immediately after speaking.
     bb.events.on("thread.active", ({ thread }) => {
       announcedThisTurn.delete(thread.id);
     });
 
-    // Cancel any queued automatic alert if the user already opened the thread.
-    bb.events.on("experimental_thread.read", ({ thread }) => {
-      const removed = queue.cancelQueuedForThread(thread.id);
-      if (removed > 0) {
-        bb.log.debug(
-          `Cancelled ${removed} queued voice alert(s) after thread ${thread.id} was read`,
-        );
-      }
-    });
-
-    // Always speak actionable user interactions (questions, approvals, forms).
-    bb.events.on("interaction.pending", async ({ thread, interaction }) => {
-      const current = await settings.get();
-      if (!current.enabled || !current.speakInteractions) return;
-      if (mutedThreads.has(thread.id)) return;
-
-      const text = sanitizeSpeechText(
-        formatInteractionAnnouncement(thread, interaction),
-        current.maxChars,
-      );
-      if (!text) return;
-
-      announcedThisTurn.add(thread.id);
-      await queue.enqueue({
-        text,
-        threadId: thread.id,
-        source: "interaction",
-        priority: "high",
-      });
-    });
-
-    // Speak when a thread fails.
-    bb.events.on("thread.failed", async ({ thread }) => {
-      const current = await settings.get();
-      if (!current.enabled || !current.speakFailures) return;
-      if (mutedThreads.has(thread.id)) return;
-
-      const text = sanitizeSpeechText(
-        formatThreadFailedAnnouncement(thread),
-        current.maxChars,
-      );
-      if (!text) return;
-
-      announcedThisTurn.add(thread.id);
-      await queue.enqueue({
-        text,
-        threadId: thread.id,
-        source: "failure",
-        priority: "high",
-      });
-    });
-
-    // Speak when a root thread (no parentThreadId) completes without already
-    // having announced itself via `voice_alert` or `interaction.pending`.
+    // Sound-only chime ("трунь") on task completion — NEVER automatic speech.
     bb.events.on("thread.idle", async ({ thread }) => {
       const current = await settings.get();
-      if (
-        !shouldSpeakIdleThread(thread, {
-          enabled: current.enabled,
-          speakRootIdle: current.speakRootIdle,
-          mutedThreadIds: mutedThreads,
-          announcedThisTurnThreadIds: announcedThisTurn,
-        })
-      ) {
+      if (!current.enabled || current.chimeOnIdle === "off") return;
+      if (thread.archivedAt !== null) return;
+      if (thread.originPluginId === "side-chat") return;
+      if (current.chimeOnIdle === "root" && thread.parentThreadId !== null) {
         return;
       }
-
-      const text = sanitizeSpeechText(
-        formatThreadIdleAnnouncement(thread),
-        current.maxChars,
-      );
-      if (!text) return;
+      if (mutedThreads.has(thread.id)) return;
+      if (announcedThisTurn.has(thread.id)) return;
 
       await queue.enqueue({
-        text,
-        threadId: thread.id,
+        kind: "chime",
         source: "idle",
         priority: "normal",
       });
     });
 
-    // Explicit agent tool so agents can speak a short, meaningful Russian update
-    // when human attention or a decision is genuinely required.
+    // Subtle chime-only cue on pending interactions / failures (no automatic voice).
+    bb.events.on("interaction.pending", async ({ thread }) => {
+      const current = await settings.get();
+      if (!current.enabled || current.chimeOnIdle === "off") return;
+      if (mutedThreads.has(thread.id)) return;
+      if (announcedThisTurn.has(thread.id)) return;
+
+      await queue.enqueue({
+        kind: "chime",
+        source: "interaction",
+        priority: "high",
+      });
+    });
+
+    bb.events.on("thread.failed", async ({ thread }) => {
+      const current = await settings.get();
+      if (!current.enabled || current.chimeOnIdle === "off") return;
+      if (mutedThreads.has(thread.id)) return;
+      if (announcedThisTurn.has(thread.id)) return;
+
+      await queue.enqueue({
+        kind: "chime",
+        source: "failure",
+        priority: "high",
+      });
+    });
+
+    // Explicit agent tool: ONLY the agent decides when to speak aloud.
     bb.agents.registerTool({
       name: "voice_alert",
       description:
-        "Speak a short Russian voice alert to the user through local Piper TTS. Use ONLY when the user's attention, decision, or review is actually needed (not for intermediate handoffs to another thread).",
+        "Speak a short Russian voice alert to the user via local Piper TTS. Automatic voice announcements are disabled (completed tasks only play a subtle chime), so YOU decide when to speak: call this when the user's whole task is genuinely done, when you need their decision/answer/help, or when you hit a blocker requiring manual intervention. Do NOT call when handing off or waiting on other threads/subagents.",
       experimental_alwaysListed: true,
       presentation: {
         label: {
@@ -231,13 +188,13 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
           .min(1)
           .max(280)
           .describe(
-            "Short, natural Russian phrase (1-2 sentences, no code/paths/URLs) telling the user what finished or what decision is needed.",
+            "Short, natural Russian phrase (1-2 sentences, no code/paths/URLs) stating what is done or what decision/help is needed.",
           ),
         priority: z
           .enum(["normal", "high"])
           .optional()
           .describe(
-            "Use 'high' for blocking decisions or urgent errors; defaults to 'normal'.",
+            "Use 'high' for blocking questions, approvals, or urgent errors; defaults to 'normal'.",
           ),
       }),
       async execute({ message, priority }, { threadId }) {
@@ -259,8 +216,8 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
         }
 
         const outcome = await queue.enqueue({
+          kind: "speech",
           text: sanitized,
-          threadId,
           source: "tool",
           priority: priority ?? "normal",
         });
@@ -272,16 +229,19 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
       },
     });
 
-    // Concise live instruction guiding agents when to speak vs stay quiet.
+    // Standing guidance injected into agent sessions so agents reliably know
+    // when to call `voice_alert` and when to stay silent.
     bb.agents.contributeInstructions(() => {
       return [
-        "You have the `voice_alert` tool to speak a short Russian voice message directly to the user on their workstation.",
-        "Call `voice_alert` ONLY when the user genuinely needs to step in: a major task is finished and ready for their review, you need a decision, or you hit a blocker.",
-        "Keep `message` to 1-2 short natural Russian sentences without code, file paths, or URLs. Do NOT call `voice_alert` for routine intermediate steps or handoffs to another thread/agent.",
+        "Automatic voice announcements are disabled (finishing a turn only plays a subtle chime).",
+        "You have the `voice_alert` tool to speak a short Russian message directly to the user on their workstation.",
+        "Call `voice_alert` ONLY when the user's attention is genuinely needed: (1) you truly finished the user's task and it is ready for review, (2) you need their decision, answer, or help, or (3) you hit a blocker that requires manual intervention.",
+        "Do NOT call `voice_alert` when delegating work to another thread/subagent, waiting on child tasks, or completing an intermediate step that is not yet ready for the user.",
+        "Keep `message` to 1-2 short natural Russian sentences without code, file paths, or URLs.",
       ].join(" ");
     });
 
-    // CLI: `bb voice-alerts <say|test|status|mute|unmute>`
+    // CLI: `bb voice-alerts <say|test|chime|status|mute|unmute>`
     bb.cli.register(
       defineCli({
         name: "voice-alerts",
@@ -319,6 +279,7 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
               }
 
               const outcome = await queue.enqueue({
+                kind: "speech",
                 text: sanitized,
                 source: "cli",
                 priority: "high",
@@ -345,6 +306,30 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
               };
             },
           }),
+          chime: cliCommand({
+            summary: "Play the short notification chime without speech",
+            options: {
+              force: {
+                type: "boolean",
+                description: "Ignore swaync DND and deduplication",
+              },
+            },
+            async run(input) {
+              const outcome = await queue.enqueue({
+                kind: "chime",
+                source: "cli",
+                priority: "high",
+                force: Boolean(input.options.force),
+              });
+              if (!outcome.spoken) {
+                return {
+                  exitCode: 1,
+                  stderr: `Chime failed: ${outcome.reason ?? "unknown error"}`,
+                };
+              }
+              return { exitCode: 0, stdout: "OK: chime played." };
+            },
+          }),
           test: cliCommand({
             summary: "Play a Russian test voice alert using Piper",
             options: {
@@ -357,6 +342,7 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
               const text =
                 "Проверка голосовых уведомлений БиБи. Руслан на связи, всё работает отлично.";
               const outcome = await queue.enqueue({
+                kind: "speech",
                 text,
                 source: "cli",
                 priority: "high",
@@ -391,9 +377,9 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
 
               const summary = {
                 enabled: current.enabled,
-                speakRootIdle: current.speakRootIdle,
-                speakInteractions: current.speakInteractions,
-                speakFailures: current.speakFailures,
+                voiceMode: "agent-tool-only",
+                chimeOnIdle: current.chimeOnIdle,
+                playChimeBeforeVoice: current.playChime,
                 respectSwayncDnd: current.respectSwayncDnd,
                 swayncDndActive: dnd,
                 piperBin: piperPath,
@@ -402,7 +388,6 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
                 modelReady: modelOk,
                 volume: current.volume,
                 lengthScale: current.lengthScale,
-                playChime: current.playChime,
                 queuePending: queue.pendingCount,
                 speaking: queue.isSpeaking,
                 mutedThreads: Array.from(mutedThreads),
@@ -413,14 +398,11 @@ export function createVoiceAlertsPlugin(deps: VoiceAlertsPluginDeps = {}) {
               }
 
               const lines = [
-                `Enabled: ${summary.enabled}`,
-                `Root chat idle alerts: ${summary.speakRootIdle}`,
-                `Interaction alerts: ${summary.speakInteractions}`,
-                `Failure alerts: ${summary.speakFailures}`,
+                `Enabled: ${summary.enabled} (voice: ${summary.voiceMode}, chimeOnIdle: ${summary.chimeOnIdle})`,
                 `Respect swaync DND: ${summary.respectSwayncDnd} (active now: ${summary.swayncDndActive})`,
                 `Piper binary: ${summary.piperBin} (${summary.piperBinReady ? "ok" : "missing"})`,
                 `Model: ${summary.modelPath} (${summary.modelReady ? "ok" : "missing"})`,
-                `Volume: ${summary.volume}, pacing: ${summary.lengthScale}, chime: ${summary.playChime}`,
+                `Volume: ${summary.volume}, pacing: ${summary.lengthScale}, chime before voice: ${summary.playChimeBeforeVoice}`,
                 `Queue: ${summary.queuePending} pending, speaking=${summary.speaking}`,
                 `Muted threads: ${summary.mutedThreads.length ? summary.mutedThreads.join(", ") : "none"}`,
               ];

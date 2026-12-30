@@ -1,28 +1,4 @@
-export interface SpeechThreadLike {
-  id: string;
-  title?: string | null;
-  parentThreadId: string | null;
-  originPluginId?: string | null;
-  archivedAt: number | null;
-}
-
-export interface SpeechInteractionLike {
-  payload:
-    | {
-        kind: "user_question";
-        questions: ReadonlyArray<{ prompt: string }>;
-      }
-    | {
-        kind: "approval";
-        subject: { kind: string };
-      }
-    | {
-        kind: string;
-      };
-}
-
 const DEFAULT_MAX_CHARS = 220;
-const MAX_TITLE_CHARS = 64;
 
 /**
  * Normalizes arbitrary markdown / agent output into clean, short text suitable
@@ -35,7 +11,7 @@ export function sanitizeSpeechText(
 ): string {
   const limit = Math.max(40, Math.min(500, Math.floor(maxChars)));
 
-  let text = raw
+  const text = raw
     // Remove fenced code blocks completely
     .replace(/```[\s\S]*?```/g, " ")
     // Replace markdown links [label](url) with just label
@@ -79,91 +55,4 @@ export function sanitizeSpeechText(
   }
 
   return `${slice.trim()}.`;
-}
-
-export function formatThreadTitle(title: string | null | undefined): string {
-  if (!title) return "";
-  const cleaned = sanitizeSpeechText(title, MAX_TITLE_CHARS)
-    .replace(/^["«»'']+/, "")
-    .replace(/["«»''.]+$/, "")
-    .trim();
-  return cleaned;
-}
-
-export function formatInteractionAnnouncement(
-  thread: Pick<SpeechThreadLike, "title">,
-  interaction: SpeechInteractionLike,
-): string {
-  const title = formatThreadTitle(thread.title);
-  const where = title ? `В чате «${title}»` : "В чате";
-
-  if (interaction.payload.kind === "user_question" && "questions" in interaction.payload) {
-    const firstPrompt = interaction.payload.questions[0]?.prompt;
-    const shortPrompt = firstPrompt ? sanitizeSpeechText(firstPrompt, 110) : "";
-    if (shortPrompt && shortPrompt.length <= 110) {
-      return `${where} агент задал вопрос: ${shortPrompt}`;
-    }
-    return `${where} агент задал вопрос, нужен твой ответ.`;
-  }
-
-  if (interaction.payload.kind === "approval" && "subject" in interaction.payload) {
-    const subjectKind = interaction.payload.subject.kind;
-    switch (subjectKind) {
-      case "plan":
-        return `${where} готов план, нужно твоё подтверждение.`;
-      case "command":
-        return `${where} нужно подтвердить выполнение команды.`;
-      case "file_change":
-        return `${where} нужно подтвердить изменение файлов.`;
-      default:
-        return `${where} требуется твоё подтверждение.`;
-    }
-  }
-
-  return `${where} нужен твой ввод.`;
-}
-
-export function formatThreadIdleAnnouncement(
-  thread: Pick<SpeechThreadLike, "title">,
-): string {
-  const title = formatThreadTitle(thread.title);
-  if (title) {
-    return `Чат «${title}» завершил работу.`;
-  }
-  return "Чат завершил работу.";
-}
-
-export function formatThreadFailedAnnouncement(
-  thread: Pick<SpeechThreadLike, "title">,
-): string {
-  const title = formatThreadTitle(thread.title);
-  if (title) {
-    return `В чате «${title}» произошла ошибка.`;
-  }
-  return "В чате произошла ошибка.";
-}
-
-export interface IdleFilterOptions {
-  enabled: boolean;
-  speakRootIdle: boolean;
-  mutedThreadIds: ReadonlySet<string>;
-  announcedThisTurnThreadIds: ReadonlySet<string>;
-}
-
-export function shouldSpeakIdleThread(
-  thread: Pick<
-    SpeechThreadLike,
-    "id" | "parentThreadId" | "originPluginId" | "archivedAt"
-  >,
-  options: IdleFilterOptions,
-): boolean {
-  if (!options.enabled || !options.speakRootIdle) return false;
-  if (thread.archivedAt !== null) return false;
-  // Only speak root chats (no parent thread)
-  if (thread.parentThreadId !== null) return false;
-  // Skip ephemeral side-chat forks
-  if (thread.originPluginId === "side-chat") return false;
-  if (options.mutedThreadIds.has(thread.id)) return false;
-  if (options.announcedThisTurnThreadIds.has(thread.id)) return false;
-  return true;
 }

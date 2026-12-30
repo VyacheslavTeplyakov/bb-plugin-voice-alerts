@@ -1,9 +1,9 @@
 {
   "name": "bb-plugin-voice-alerts",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "license": "MIT",
   "type": "module",
-  "description": "Local Piper TTS voice alerts for actionable BB events: questions, approvals, errors, root chat completions, and agent announcements.",
+  "description": "Agent-driven local Piper TTS voice alerts and subtle completion chimes for BB on Linux.",
   "author": "VyacheslavTeplyakov",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
   },
   "bb": {
     "name": "Voice Alerts",
-    "description": "Local Piper TTS voice alerts for questions, approvals, errors, root chat completions, and explicit agent messages.",
+    "description": "Agent-driven local Piper TTS voice alerts with a subtle chime on task completion.",
     "branding": {
       "icon": "Volume2"
     },

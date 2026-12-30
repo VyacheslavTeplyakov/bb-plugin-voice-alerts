@@ -1,54 +1,51 @@
 # BB Voice Alerts
 
-Плагин для **[BB](https://getbb.app)**, который озвучивает на Linux только те события, где реально нужно внимание человека — локальным офлайн-движком **[Piper TTS](https://github.com/OHF-Voice/piper1-gpl)** на CPU, без облачных API, ключей и фонового жора памяти.
+Плагин для **[BB](https://getbb.app)**, который разделяет фоновые «дзынь»-сигналы и настоящие голосовые сообщения на Linux через локальный офлайн-движок **[Piper TTS](https://github.com/OHF-Voice/piper1-gpl)** на CPU — без облачных API, ключей и фонового жора памяти.
 
-Изначально создан для работы с BB на **Linux / Hyprland / PipeWire / swaync**, чтобы избавиться от шумных уведомлений о промежуточных шагах субагентов и вместо абстрактного «дзынь» слышать голосом, что именно произошло.
+Изначально создан для работы с BB на **Linux / Hyprland / PipeWire / swaync**: когда ведущий чат делегирует задачи воркерам и уходит в ожидание, система не орёт голосом «чат завершил работу» — вместо этого играет только короткий мягкий «трунь», а **голос вызывает сам агент** инструментом `voice_alert`, когда задача действительно сделана или нужна помощь человека.
 
 ---
 
 ## Что умеет плагин
 
-- **Фильтрует шум, озвучивает главное:**
-  - **Вопросы и запросы подтверждения** (`interaction.pending`) — говорит, в каком чате агент задал вопрос или ждёт аппрува плана/команды/файлов.
-  - **Ошибки** (`thread.failed`) — сразу предупреждает, что чат упал с ошибкой.
-  - **Завершение обычных корневых чатов** (`thread.idle` при `parentThreadId === null`) — сообщает о завершении работы. Дочерние треды (воркеры/субагенты) и `side-chat` при `idle` молчат.
-- **Инструмент `voice_alert` для самих агентов:**
-  - Агент может сам озвучить короткую осмысленную фразу: *«Собрал релиз, тесты зелёные — глянь diff»*.
-  - Если агент уже вызвал `voice_alert` в этом ходу, последующий `thread.idle` не будет дублировать фразу общим «Чат завершил работу».
+- **Никакого автоматического голосового спама:**
+  - Автоматические события (`thread.idle`, `interaction.pending`, `thread.failed`) **никогда не включают голос** — проигрывается только короткий мягкий звуковой «трунь» (настраивается: `all` / `root` / `off`, с защитой от серии повторных «дзынь» в пределах 2 секунд).
+- **Голосом управляет сам агент (`voice_alert`):**
+  - Агент вызывает `voice_alert({ message, priority })` только когда реально нужно внимание человека: задача целиком готова к приёмке, нужно решение/ответ или возник блокер.
+  - Если агент делегировал работу другому треду и ждёт ответа — он не вызывает `voice_alert`.
+  - Если агент вызвал `voice_alert` в текущем ходу, лишний «трунь» на `thread.idle` в конце этого же хода не дублируется.
 - **Аккуратный звук на PipeWire / ALSA:**
-  - Перед фразой в тот же WAV-поток добавляется **180 мс тишины** (пробуждает аудиокарту/PipeWire, чтобы не глоталось начало фразы), мягкий **двухтоновый «дзынь» (240 мс)** и короткая пауза **140 мс**.
+  - Перед голосом в тот же WAV-поток вклеивается **180 мс тишины** (пробуждает аудиокарту/PipeWire, чтобы не глоталось начало фразы), мягкий **двухтоновый «дзынь» (240 мс)** и пауза **140 мс**.
   - Очередь воспроизведения (FIFO) — два агента никогда не заговорят одновременно хором.
-  - Если вы уже открыли тред (`experimental_thread.read`), ещё не проигранные автоматические оповещения для него снимаются из очереди.
   - Перед синтезом автоматически вырезаются блоки кода, URL, длинные пути, `@thread:...` и лишний Markdown.
 - **Уважает «Не беспокоить» в `swaync`:**
-  - Перед озвучкой проверяет `swaync-client -D` (если включён DND — молчит; поведение настраивается).
+  - Перед звуком и голосом проверяет `swaync-client -D` (если включён DND — молчит; поведение настраивается).
 - **Ноль RAM в простое:**
-  - `piper` запускается на момент синтеза (~0.5 сек на CPU) и сразу освобождает память.
+  - Для «трунь» `piper` вообще не запускается (<1 мс генерации PCM в памяти); для речи `piper` запускается только на момент синтеза (~0.5 сек на CPU) и сразу освобождает память.
 
 ---
 
 ## Как это устроено
 
 ```text
-BB events (interaction.pending / thread.failed / root thread.idle)
+Agent tool (`voice_alert`) / CLI (`bb voice-alerts say|test`)
   │
-  ├──► speech-text.ts   ── очистка Markdown/кода/URL и формирование короткой фразы
-  │
+  ├──► speech-text.ts   ── очистка Markdown/кода/URL и обрезка по границе фразы
   └──► tts-runner.ts    ── FIFO-очередь, дедупликация, проверка swaync DND
-         │
          ├──► piper (ONNX, CPU) ── генерация временного WAV
-         ├──► wav-chime.ts      ── вклейка 180мс тишины + «дзынь» + 140мс паузы + речь
-         └──► pw-play / paplay / aplay ── воспроизведение и удаление временного WAV
+         ├──► wav-chime.ts      ── 180мс тишины + «дзынь» + 140мс паузы + речь
+         └──► pw-play / paplay / aplay ── воспроизведение и удаление WAV
 
-Agent tool (`voice_alert`) / CLI (`bb voice-alerts ...`) ──► в ту же очередь
+BB events (`thread.idle` / `interaction.pending` / `thread.failed`)
+  └──► wav-chime.ts (chime-only WAV, без Piper) ──► та же очередь и DND
 ```
 
 Структура проекта:
-- `server.ts` — точка входа BB-плагина: настройки, подписки на события, инструмент `voice_alert`, инструкции агентам и CLI `bb voice-alerts`.
-- `speech-text.ts` — чистая логика очистки текста, форматирования фраз и фильтрации корневых/дочерних тредов.
-- `tts-runner.ts` — очередь речи, запуск `piper` и аудиоплеера, проверка DND (`swaync-client -D`).
-- `wav-chime.ts` — парсер/кодер 16-bit PCM WAV и синтез мягкого гармонического «дзынь» без внешних аудиофайлов и зависимостей.
-- `skills/voice-alerts/SKILL.md` — документация плагина, автоматически подключаемая агентам BB.
+- `server.ts` — точка входа BB-плагина: настройки, «трунь» на событиях, инструмент `voice_alert`, инструкции агентам и CLI `bb voice-alerts`.
+- `speech-text.ts` — очистка текста от кода/Markdown/URL и аккуратная обрезка.
+- `tts-runner.ts` — FIFO-очередь аудио, запуск `piper` и `pw-play`/`paplay`/`aplay`, проверка `swaync` DND.
+- `wav-chime.ts` — парсер/кодер 16-bit PCM WAV и синтез мягкого «трунь» (отдельно и перед речью) без внешних аудиофайлов.
+- `skills/voice-alerts/SKILL.md` — документация плагина для агентов BB.
 - `scripts/install-piper.sh` — скрипт установки `piper-tts` и скачивания голосовой модели.
 - `server.test.ts` — юнит-тесты на Vitest и `@get-bb/plugin-sdk/testing`.
 
@@ -73,11 +70,9 @@ Agent tool (`voice_alert`) / CLI (`bb voice-alerts ...`) ──► в ту же 
 curl -fsSL https://raw.githubusercontent.com/VyacheslavTeplyakov/bb-plugin-voice-alerts/main/scripts/install-piper.sh | bash
 ```
 
-Или, если вы уже клонировали репозиторий:
+Или с другим голосом (если клонировали репозиторий):
 
 ```sh
-./scripts/install-piper.sh
-# или с другим голосом, например:
 ./scripts/install-piper.sh ru_RU-dmitri-medium
 ./scripts/install-piper.sh ru_RU-irina-medium
 ```
@@ -95,14 +90,14 @@ bb plugin install https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts
 Или с привязкой к релизу по semver:
 
 ```sh
-bb plugin install git:https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts.git@^0.1.0
+bb plugin install git:https://github.com/VyacheslavTeplyakov/bb-plugin-voice-alerts.git@^0.2.0
 ```
 
 *(Для локальной разработки из клонированной папки: `bb plugin install .`)*
 
-### 3. (Рекомендуется) Приглушите шум встроенных уведомлений BB
+### 3. (Рекомендуется) Настройте встроенные уведомления BB
 
-Чтобы стандартные десктопные всплывашки BB не сыпались на каждый промежуточный ход, но продолжали приходить на вопросы, аппрувы и ошибки:
+Чтобы стандартные десктопные всплывашки BB не сыпались на каждый промежуточный ход, но приходили на вопросы, аппрувы и ошибки:
 
 ```sh
 bb plugin config push-notifications set defaultLevel input-only
@@ -113,20 +108,20 @@ bb plugin config push-notifications set childLevel input-only
 
 ```sh
 bb voice-alerts status
-bb voice-alerts test
+bb voice-alerts chime   # только «трунь»
+bb voice-alerts test    # «трунь» + тестовая фраза Руслана
 ```
-
-Вы услышите короткий «дзынь» и тестовую фразу голосом Руслана.
 
 ---
 
 ## Команды CLI
 
 ```sh
-bb voice-alerts status [--json]              # статус, пути к Piper/модели, состояние swaync DND
-bb voice-alerts test [--force]               # проиграть тестовую фразу
+bb voice-alerts status [--json]              # статус, режим, пути к Piper/модели, состояние DND
+bb voice-alerts test [--force]               # проиграть тестовую голосовую фразу
+bb voice-alerts chime [--force]              # проиграть только «трунь» без голоса
 bb voice-alerts say "Текст" [--force]        # озвучить произвольную фразу (--force игнорирует DND)
-bb voice-alerts mute                         # временно выключить озвучку глобально
+bb voice-alerts mute                         # выключить плагин глобально
 bb voice-alerts mute --thread <threadId>     # замьютить конкретный тред
 bb voice-alerts unmute [--thread <threadId>] # включить обратно
 ```
@@ -135,14 +130,12 @@ bb voice-alerts unmute [--thread <threadId>] # включить обратно
 
 ## Настройки
 
-Все параметры доступны в **BB → Settings → Installed plugins → Voice Alerts** или через CLI `bb plugin config voice-alerts set <ключ> <значение>`:
+Все параметры доступны в **BB → Settings → Installed plugins → Voice Alerts** или через `bb plugin config voice-alerts set <ключ> <значение>`:
 
 | Параметр | По умолчанию | Описание |
 |---|---|---|
 | `enabled` | `true` | Главный выключатель плагина |
-| `speakRootIdle` | `true` | Озвучивать завершение обычных корневых чатов (без `parentThreadId`) |
-| `speakInteractions` | `true` | Озвучивать вопросы, аппрувы и формы (`interaction.pending`) |
-| `speakFailures` | `true` | Озвучивать ошибки (`thread.failed`) |
+| `chimeOnIdle` | `"all"` | Звуковой «трунь» (без голоса) при завершении задач: `"all"`, `"root"` или `"off"` |
 | `playChime` | `true` | Добавлять короткий «дзынь» перед голосом (180 мс тишины для пробуждения звука остаются всегда) |
 | `respectSwayncDnd` | `true` | Молчать, если `swaync-client -D` возвращает `true` |
 | `piperBin` | `~/.local/share/bb-voice-alerts/venv/bin/piper` | Путь к бинарнику `piper` |
@@ -154,24 +147,16 @@ bb voice-alerts unmute [--thread <threadId>] # включить обратно
 Примеры быстрой подстройки:
 
 ```sh
+# Оставить «трунь» только для корневых чатов (или вообще выключить: off)
+bb plugin config voice-alerts set chimeOnIdle root
+
 # Сделать голос чуть быстрее и тише
 bb plugin config voice-alerts set lengthScale 0.92
 bb plugin config voice-alerts set volume 0.8
 
-# Переключиться на другой голос Piper (после скачивания через install-piper.sh)
+# Переключиться на другой голос Piper
 bb plugin config voice-alerts set modelPath "~/.local/share/bb-voice-alerts/models/ru_RU-irina-medium.onnx"
-
-# Выключить «дзынь», оставив только голос
-bb plugin config voice-alerts set playChime false
 ```
-
----
-
-## Инструмент для агентов (`voice_alert`)
-
-Плагин регистрирует нативный инструмент `voice_alert` (с `experimental_alwaysListed: true`) и короткую инструкцию для агентов:
-- Агенты вызывают `voice_alert({ message, priority })` только когда реально нужно внимание пользователя (задача готова к приёмке, нужна развилка или ответ), и **не** вызывают его при промежуточных передачах работы другим тредам.
-- Повторная автоматическая озвучка `thread.idle` в этом же ходу подавляется, чтобы не было двойных сообщений.
 
 ---
 

@@ -10,7 +10,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { wrapSpeechWav } from "./wav-chime.js";
+import { createChimeOnlyWav, wrapSpeechWav } from "./wav-chime.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -41,13 +41,20 @@ export interface SpeakConfig {
   respectSwayncDnd: boolean;
 }
 
-export interface SpeechItem {
-  text: string;
-  threadId?: string | null;
-  source: "interaction" | "failure" | "idle" | "tool" | "cli";
-  priority: "normal" | "high";
-  force?: boolean;
-}
+export type AudioItem =
+  | {
+      kind: "speech";
+      text: string;
+      source: "tool" | "cli";
+      priority: "normal" | "high";
+      force?: boolean;
+    }
+  | {
+      kind: "chime";
+      source: "idle" | "interaction" | "failure" | "cli";
+      priority: "normal" | "high";
+      force?: boolean;
+    };
 
 export interface SpeechOutcome {
   spoken: boolean;
@@ -56,6 +63,11 @@ export interface SpeechOutcome {
 
 export type SpeakExecutor = (
   text: string,
+  config: SpeakConfig,
+  signal: AbortSignal,
+) => Promise<void>;
+
+export type ChimeExecutor = (
   config: SpeakConfig,
   signal: AbortSignal,
 ) => Promise<void>;
@@ -216,6 +228,49 @@ async function resolveAudioPlayer(): Promise<
   return null;
 }
 
+async function playWavFile(
+  wavPath: string,
+  volume: number,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<void> {
+  const player = await resolveAudioPlayer();
+  if (!player) {
+    throw new Error("No audio player found (checked pw-play, paplay, aplay)");
+  }
+
+  const clampedVolume = Math.max(0.1, Math.min(1.5, volume));
+  const playerArgs =
+    player === "pw-play"
+      ? ["--volume", clampedVolume.toFixed(2), wavPath]
+      : player === "paplay"
+        ? ["--volume", String(Math.round(clampedVolume * 65536)), wavPath]
+        : [wavPath];
+
+  await runProcess(player, playerArgs, {
+    env,
+    signal,
+    timeoutMs: 45_000,
+  });
+}
+
+export async function playChimeOnly(
+  config: SpeakConfig,
+  signal: AbortSignal,
+): Promise<void> {
+  const env = buildAudioEnv();
+  const tempDir = await mkdtemp(join(tmpdir(), "bb-voice-chime-"));
+  const wavPath = join(tempDir, "chime.wav");
+
+  try {
+    await writeFile(wavPath, createChimeOnlyWav());
+    if (signal.aborted) return;
+    await playWavFile(wavPath, config.volume, env, signal);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 export async function speakWithPiper(
   text: string,
   config: SpeakConfig,
@@ -229,11 +284,6 @@ export async function speakWithPiper(
   }
   if (!(await fileIsReadable(modelPath))) {
     throw new Error(`Piper model not found: ${modelPath}`);
-  }
-
-  const player = await resolveAudioPlayer();
-  if (!player) {
-    throw new Error("No audio player found (checked pw-play, paplay, aplay)");
   }
 
   const env = buildAudioEnv();
@@ -269,40 +319,26 @@ export async function speakWithPiper(
     const playbackWavPath = join(tempDir, "alert-ready.wav");
     await writeFile(playbackWavPath, wrappedWav);
 
-    const clampedVolume = Math.max(0.1, Math.min(1.5, config.volume));
-    const playerArgs =
-      player === "pw-play"
-        ? ["--volume", clampedVolume.toFixed(2), playbackWavPath]
-        : player === "paplay"
-          ? [
-              "--volume",
-              String(Math.round(clampedVolume * 65536)),
-              playbackWavPath,
-            ]
-          : [playbackWavPath];
-
-    await runProcess(player, playerArgs, {
-      env,
-      signal,
-      timeoutMs: 45_000,
-    });
+    await playWavFile(playbackWavPath, config.volume, env, signal);
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
 interface QueuedEntry {
-  item: SpeechItem;
+  item: AudioItem;
   resolve: (outcome: SpeechOutcome) => void;
 }
 
 export interface SpeechQueueOptions {
   getConfig: () => Promise<SpeakConfig>;
   speaker?: SpeakExecutor;
+  chimePlayer?: ChimeExecutor;
   checkDnd?: DndChecker;
   logger: LoggerLike;
   maxQueueSize?: number;
   dedupeWindowMs?: number;
+  chimeDedupeWindowMs?: number;
   now?: () => number;
 }
 
@@ -310,10 +346,12 @@ export class SpeechQueue {
   private readonly queue: QueuedEntry[] = [];
   private readonly getConfig: () => Promise<SpeakConfig>;
   private readonly speaker: SpeakExecutor;
+  private readonly chimePlayer: ChimeExecutor;
   private readonly checkDnd: DndChecker;
   private readonly logger: LoggerLike;
   private readonly maxQueueSize: number;
   private readonly dedupeWindowMs: number;
+  private readonly chimeDedupeWindowMs: number;
   private readonly now: () => number;
   private readonly controller = new AbortController();
 
@@ -321,14 +359,17 @@ export class SpeechQueue {
   private disposed = false;
   private lastSpokenText = "";
   private lastSpokenAt = 0;
+  private lastChimeAt = 0;
 
   constructor(options: SpeechQueueOptions) {
     this.getConfig = options.getConfig;
     this.speaker = options.speaker ?? speakWithPiper;
+    this.chimePlayer = options.chimePlayer ?? playChimeOnly;
     this.checkDnd = options.checkDnd ?? checkSwayncDnd;
     this.logger = options.logger;
     this.maxQueueSize = options.maxQueueSize ?? 8;
     this.dedupeWindowMs = options.dedupeWindowMs ?? 5_000;
+    this.chimeDedupeWindowMs = options.chimeDedupeWindowMs ?? 2_000;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -340,32 +381,45 @@ export class SpeechQueue {
     return this.processing;
   }
 
-  enqueue(item: SpeechItem): Promise<SpeechOutcome> {
+  enqueue(item: AudioItem): Promise<SpeechOutcome> {
     if (this.disposed) {
       return Promise.resolve({ spoken: false, reason: "disposed" });
     }
 
-    const text = item.text.trim();
-    if (!text) {
-      return Promise.resolve({ spoken: false, reason: "empty" });
-    }
-
     const nowMs = this.now();
-    if (
-      !item.force &&
-      text === this.lastSpokenText &&
-      nowMs - this.lastSpokenAt < this.dedupeWindowMs
-    ) {
-      return Promise.resolve({ spoken: false, reason: "duplicate" });
+
+    if (item.kind === "speech") {
+      const text = item.text.trim();
+      if (!text) {
+        return Promise.resolve({ spoken: false, reason: "empty" });
+      }
+      if (
+        !item.force &&
+        text === this.lastSpokenText &&
+        nowMs - this.lastSpokenAt < this.dedupeWindowMs
+      ) {
+        return Promise.resolve({ spoken: false, reason: "duplicate" });
+      }
+      item = { ...item, text };
+    } else {
+      // Collapse burst chimes if one just played or is already queued
+      const hasQueuedChime = this.queue.some(
+        (entry) => entry.item.kind === "chime",
+      );
+      if (
+        !item.force &&
+        (hasQueuedChime || nowMs - this.lastChimeAt < this.chimeDedupeWindowMs)
+      ) {
+        return Promise.resolve({ spoken: false, reason: "duplicate" });
+      }
     }
 
-    // If queue is full, drop the oldest normal-priority automatic item first
+    // If queue is full, drop the oldest normal-priority chime or speech first
     if (this.queue.length >= this.maxQueueSize) {
       const dropIdx = this.queue.findIndex(
         (entry) =>
-          entry.item.priority !== "high" &&
-          entry.item.source !== "cli" &&
-          entry.item.source !== "tool",
+          entry.item.kind === "chime" ||
+          (entry.item.priority !== "high" && entry.item.source !== "cli"),
       );
       if (dropIdx !== -1) {
         const [dropped] = this.queue.splice(dropIdx, 1);
@@ -376,12 +430,8 @@ export class SpeechQueue {
     }
 
     return new Promise((resolve) => {
-      const entry: QueuedEntry = {
-        item: { ...item, text },
-        resolve,
-      };
+      const entry: QueuedEntry = { item, resolve };
       if (item.priority === "high") {
-        // Place ahead of lower-priority queued alerts
         const insertIdx = this.queue.findIndex(
           (queued) => queued.item.priority !== "high",
         );
@@ -396,27 +446,6 @@ export class SpeechQueue {
 
       void this.drain();
     });
-  }
-
-  /**
-   * Cancels queued (not yet started) automatic alerts for a thread that the user
-   * has just opened/read.
-   */
-  cancelQueuedForThread(threadId: string): number {
-    let removed = 0;
-    for (let i = this.queue.length - 1; i >= 0; i -= 1) {
-      const entry = this.queue[i];
-      if (
-        entry &&
-        entry.item.threadId === threadId &&
-        entry.item.source !== "cli"
-      ) {
-        this.queue.splice(i, 1);
-        entry.resolve({ spoken: false, reason: "thread_read" });
-        removed += 1;
-      }
-    }
-    return removed;
   }
 
   dispose(): void {
@@ -443,17 +472,26 @@ export class SpeechQueue {
             const dnd = await this.checkDnd(this.controller.signal);
             if (dnd) {
               this.logger.debug(
-                `Skipped voice alert (swaync DND active): ${next.item.source}`,
+                `Skipped ${next.item.kind} alert (swaync DND active): ${next.item.source}`,
               );
               next.resolve({ spoken: false, reason: "dnd" });
               continue;
             }
           }
 
-          await this.speaker(next.item.text, config, this.controller.signal);
-          this.lastSpokenText = next.item.text;
-          this.lastSpokenAt = this.now();
-          next.resolve({ spoken: true });
+          if (next.item.kind === "chime") {
+            await this.chimePlayer(config, this.controller.signal);
+            this.lastChimeAt = this.now();
+            next.resolve({ spoken: true });
+          } else {
+            await this.speaker(next.item.text, config, this.controller.signal);
+            this.lastSpokenText = next.item.text;
+            this.lastSpokenAt = this.now();
+            if (config.playChime) {
+              this.lastChimeAt = this.lastSpokenAt;
+            }
+            next.resolve({ spoken: true });
+          }
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           if (!this.disposed) {
